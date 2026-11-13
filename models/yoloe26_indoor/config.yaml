@@ -1,0 +1,27 @@
+# YOLOE-26m (text-prompt, fused) indoor vocabulary, 99 classes, seg head, 640x640 nv12.
+# 10 outputs, NHWC: 3 scales x [cls 99, box 4 (LTRB, reg_max 1), mask coef 32]
+# + proto [1,160,160,32]. Class names: yoloe26m_indoor99_labels.txt (one per line).
+#
+# Normalisation: the ONNX expects RGB in [0,1] (Ultralytics does not bake /255
+# into the graph), so data_scale 1/255 is the complete normalisation.
+# calib.py hands raw 0-255 RGB to the packer, which applies the same 1/255.
+model_parameters:
+  onnx_model: "yoloe26m_indoor99_seg_bpu.onnx"
+  march: "nash-m"
+  working_dir: "./out_int8"
+  output_model_file_prefix: "yoloe26m_indoor99_seg_nashm_640x640_nv12"
+input_parameters:
+  input_name: "images"
+  input_shape: "1x3x640x640"
+  input_type_train: "rgb"
+  input_type_rt: "nv12"
+  input_layout_train: "NCHW"
+  norm_type: "data_scale"
+  scale_value: "0.003921568627451"
+calibration_parameters:
+  cal_data_dir: "/ws/cal_norm/images"
+  calibration_type: "default"
+compiler_parameters:
+  optimize_level: "O2"
+  compile_mode: "latency"
+  jobs: 32

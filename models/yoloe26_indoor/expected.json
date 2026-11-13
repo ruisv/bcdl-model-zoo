@@ -1,0 +1,121 @@
+{
+  "model": "yoloe26m_indoor99_seg_nashm_640x640_nv12",
+  "upstream": "Ultralytics YOLOE-26m-seg (text-prompt), frozen at export to a fixed 99-class indoor vocabulary (indoor_spec.INDOOR)",
+  "licence": {
+    "tier": "RECIPE ONLY — copyleft",
+    "detail": "Ultralytics YOLOE is AGPL-3.0; the weights, the exported ONNX and any .hbm compiled from them are derivatives under it. Commercial or closed-source use needs an Ultralytics Enterprise licence. The head also carries class embeddings computed with the MobileCLIP2 text encoder that Ultralytics distributes (mobileclip2_b.ts); that encoder's own terms were not reviewed.",
+    "redistributable": "AGPL obligations",
+    "commercial": false,
+    "reviewed": "2026-11-13"
+  },
+  "input_shape": "1x3x640x640",
+  "input_type_rt": "nv12",
+  "input_type_train": "rgb",
+  "normalisation": "data_scale 1/255, mean 0 — compiler-side; the ONNX takes RGB in [0,1]",
+  "preprocess": "letterbox to 640x640, aspect preserved, centred, pad 114 (BCDL letterbox_numpy / letterboxCpu)",
+  "march": "nash-m",
+  "vocabulary": {
+    "classes": 99,
+    "order": "indoor_spec.INDOOR: 10 navigation landmarks, then people/pets, furniture, appliances, electronics, kitchen, bathroom, decor, structure, misc",
+    "labels_file": "yoloe26m_indoor99_labels.txt, written by export.py --labels",
+    "prompts": "v1 = each class name is its own prompt. The v2 prompt ensembles in indoor_spec.py were measured and rejected (see rejected_builds)."
+  },
+  "outputs": {
+    "layout": "10 = 3 scales x [cls 99, box 4, mask_coef 32] + proto, NHWC",
+    "stride8": {"cls": "1x80x80x99", "box": "1x80x80x4", "coef": "1x80x80x32"},
+    "stride16": {"cls": "1x40x40x99", "box": "1x40x40x4", "coef": "1x40x40x32"},
+    "stride32": {"cls": "1x20x20x99", "box": "1x20x20x4", "coef": "1x20x20x32"},
+    "proto": "1x160x160x32",
+    "reg_max": 1,
+    "decode": "BCDL InstanceSegmenter: plain LTRB box (reg_max 1 => 4 channels, auto-detected), per-cell argmax + sigmoid, per-class NMS, then per-detection mask = sigmoid(coef . proto) cropped and un-letterboxed — all on the CPU. The one-to-one (end-to-end) head branch is the one exported."
+  },
+  "toolchain": {
+    "openexplorer": "3.7.0",
+    "hbdk": "4.7.5",
+    "hb_compile": "3.5.3",
+    "board_system": "4.0.5",
+    "ultralytics": "8.4.124",
+    "note": "The export comes out at ONNX IR 9 with this Ultralytics/torch; export.py caps it to 9 in case a newer stack emits IR 10."
+  },
+  "calibration": {
+    "set": "120 Open Images V7 validation images positive for an indoor-scene label (eval_build_set.py writes indoor_calib.json), letterboxed like the runtime, disjoint from the evaluation set (calib.py asserts it)",
+    "calibration_type": "default (the compiler's own search)",
+    "packer": "common/calib_pack.py, range [0, 1] after data_scale"
+  },
+  "cosine": {
+    "A": 0.99,
+    "B": 1.0,
+    "C": 0.99,
+    "measured_output_quantised": {
+      "cls": [0.995094, 0.992225, 0.993714],
+      "box": [0.967208, 0.971538, 0.993455],
+      "mask_coef": [0.962521, 0.968328, 0.971274],
+      "proto": 0.985139
+    },
+    "note": "hb_compile's printed output cosines (on calibration data; strides 8/16/32). The box and mask-coefficient outputs miss the usual 0.99 gate, and the task metric below says that costs nothing in aggregate — this model is accepted on the task metric, not on cosine."
+  },
+  "task_metric": {
+    "name": "Open Images style AP50 per class group on held-out indoor images; image-level AP for classes Open Images only labels per image",
+    "protocol": "eval_build_set.py: every Open Images V7 validation+test image with a Door or Stairs box, or human-verified (positive or negative) for Elevator/Escalator/Handrail, then indoor-scene images to fill — 1952 images. A class group is scored only on images where it was human-verified; group-of boxes absorb detections. Board: board_eval.py (NV12 through the .hbm, BCDL's own decode). Float: eval_float.py on the same letterbox. eval_score.py scores both against the same ground truth.",
+    "threshold": "board mAP50 over the groups with >= 20 ground-truth boxes no more than 0.01 below float",
+    "measured": {
+      "groups_ge20_boxes": 25,
+      "map50_board_int8": 0.484,
+      "map50_float": 0.478,
+      "map50_float_nv12_input": 0.482,
+      "map50_reference_yolov8s_oiv7": 0.481,
+      "door_ap50": {"board": 0.436, "float": 0.431, "yolov8s_oiv7": 0.418},
+      "stairs_ap50": {"board": 0.327, "float": 0.247, "yolov8s_oiv7": 0.446},
+      "escalator_image_ap": {"board": 0.840, "float": 0.847},
+      "handrail_image_ap": {"board": 0.493, "float": 0.473}
+    },
+    "note": "yolov8s-oiv7 is supervised on Open Images itself, so it also has these images' annotation conventions on its side. int8 does not move the aggregate but moves near-tied classes both ways (stairs 0.25->0.33 and window 0.20->0.27 up; window blind 0.38->0.22 and bottle 0.54->0.46 down): quantisation flips which of two close classes wins a cell. The float-with-NV12-input run (0.482) shows the chroma subsampling is not the cause."
+  },
+  "navigation_check": {
+    "protocol": "eval_places_nav.py: Places365 validation scene classes as presence labels — elevator = elevator/door + elevator_lobby (200), escalator = escalator/indoor (100), stairs = staircase (100) against 1000 images of ten other indoor scenes. Score per image = max confidence of the class. Float model.",
+    "measured": {
+      "elevator_image_ap": 0.461,
+      "escalator_image_ap": 0.743,
+      "stairs_image_ap": {"yoloe26m": 0.350, "yolov8s_oiv7": 0.447},
+      "elevator_recall_at_0.25": 0.18
+    },
+    "note": "Navigation classes come out with low scores; at the usual 0.25 threshold most elevator images get no detection. Pick a lower per-class threshold on your own frames."
+  },
+  "masks": {
+    "protocol": "board_mask_compare.py: float raw outputs for 40 eval images decoded with BCDL's decode_instance_seg vs the .hbm end to end; float instances at conf >= 0.25 matched to a board instance of the same class at box IoU >= 0.5",
+    "measured": {"matched": "126 / 161 (78.3%)", "mask_iou_mean": 0.928, "mask_iou_median": 0.945, "mask_iou_p10": 0.852},
+    "note": "Unmatched instances are ones whose score crossed 0.25 or whose class flipped between float and int8, the same effect as in task_metric."
+  },
+  "native_check": {
+    "protocol": "eval_float.py --check 100: the exported graph decoded by eval_lib vs native Ultralytics YOLOE with the same vocabulary, first 100 evaluation images",
+    "measured": "415 of 426 native detections at conf >= 0.25 matched (same class, box IoU > 0.9); score difference mean 0.0021",
+    "note": "The unmatched ones are where native end-to-end top-k and per-cell argmax legitimately pick differently."
+  },
+  "decoder_check": {
+    "protocol": "board_decoder_check.py: the same float raw outputs through eval_lib.decode_ltrb (host) and BCDL's decode_instance_seg",
+    "measured": "3589 of 3590 detections identical (same class, < 2 px), score difference 0",
+    "note": "Establishes that float-vs-board differences in task_metric are quantisation and input path, not the evaluator."
+  },
+  "measured": {
+    "note": "S100P sw 4.0.5. Latency is hrt_model_exec perf, thread_num 1, 300 frames, min of 3 back-to-back runs on a board that was NOT quiet (a resident robot stack was running), so treat it as an upper bound.",
+    "hbm_bytes": 33991768,
+    "latency_ms": 6.06,
+    "detect_no_masks_ms": 8.4,
+    "detect_with_masks_ms": 37.5,
+    "detect_note": "Python detect() incl. set_input + infer + decode; with masks on office_desk.jpg (14 instances). Mask assembly on the CPU is most of it — leave compute_masks off when only boxes are needed."
+  },
+  "known_limits": [
+    "Computer monitors are a blind spot: monitor AP 0.03. eval_prompt_probe.py tried 'computer monitor', 'monitor', 'computer screen', 'desktop monitor', 'lcd monitor', 'display screen'; the best reached 0.17, and the monitor in office_desk.jpg scores 0.019 (as 'television') even with a three-class vocabulary. A model limit, not a vocabulary one.",
+    "Stairs trail a supervised detector (0.33 vs 0.45) — where missing a staircase matters, use a detector trained on stairs or fine-tune.",
+    "Windows are often labelled 'mirror'; shelves, cabinets and books (dense, small, overlapping) trail the supervised reference."
+  ],
+  "rejected_builds": [
+    {"name": "YOLOE-26s", "why": "0.453 mAP50 (>= 20-box groups) against 0.478 for 26m; bottles 0.22 vs 0.54."},
+    {"name": "YOLOE-26l", "why": "0.483 against 0.478 for 26m, both with v2 prompt ensembles — half a point — and door+stairs flat (0.309 vs 0.305). Not worth the size."},
+    {"name": "v2 prompt ensembles", "why": "Averaging the embeddings of synonyms (stairs/staircase/steps/stairway, ...) changed the aggregate by +0.004 on 26s and 0.000 on 26m, while moving classes both ways (TV up, picture frame and stairs down)."}
+  ],
+  "board_verification": {
+    "status": "complete",
+    "note": "Built from this recipe and board-verified end to end: task metric on 1952 held-out images, mask agreement, decoder equivalence, latency. BCDL's board test (test_indoor_seg_office) runs it on the board's office_desk.jpg."
+  }
+}

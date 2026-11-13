@@ -1,0 +1,119 @@
+{
+  "model": "places365_resnet50_nashm_224x224_nv12",
+  "upstream": "CSAIL Places365-CNN ResNet50 (resnet50_places365.pth.tar), 365 scene classes",
+  "licence": {
+    "tier": "Redistributable, with one thing worth checking",
+    "detail": "Code MIT. The upstream README releases the pretrained Places365-CNN weights under CC BY (attribution: link the paper or the Places project page) — and that grant comes from the dataset's own authors, so the usual weights-vs-training-data gap is theirs to close, not a third party's. Two things remain: the README also says the copyright of the images belongs to the image owners, and the dataset itself is now distributed only for research, through a request form. Attribution is required on any redistribution.",
+    "redistributable": "yes, CC BY (attribution)",
+    "commercial": "CC BY permits it; check the image-copyright note before relying on that",
+    "reviewed": "2026-11-13"
+  },
+  "input_shape": "1x3x224x224",
+  "input_type_rt": "nv12",
+  "input_type_train": "rgb",
+  "normalisation": "ImageNet mean 123.675/116.28/103.53, scale 1/58.395, 1/57.12, 1/57.375 — compiler-side; the ONNX takes normalised RGB",
+  "preprocess": "stretch to 256x256, centre-crop 224x224 (the upstream evaluation transform). Not a letterbox: the network was trained on whole-scene crops.",
+  "preprocess_check": {
+    "protocol": "float, every 4th Places365 validation image (9125), each widened to a 4:3 aspect to stand in for a camera frame; same ResNet50 ONNX",
+    "measured": {
+      "resize_256_centre_crop_224": {
+        "top1": 0.5499,
+        "top5": 0.8496
+      },
+      "letterbox_224_pad114": {
+        "top1": 0.5142,
+        "top5": 0.8192
+      },
+      "square_originals_stretch_224": {
+        "top1": 0.5548,
+        "top5": 0.8505
+      },
+      "square_originals_resize_crop": {
+        "top1": 0.5466,
+        "top5": 0.8487
+      }
+    },
+    "note": "Letterboxing costs 3.6 points top-1. Stretching without padding is as good as the upstream crop."
+  },
+  "outputs": {
+    "logits": "1x365",
+    "names": "categories_places365.txt from the upstream repo (e.g. '/o/office 244')",
+    "indoor_flag": "IO_places365.txt from the upstream repo (1 = indoor, 2 = outdoor)",
+    "decode": "BCDL Classifier (softmax + top-k)."
+  },
+  "toolchain": {
+    "openexplorer": "3.7.0",
+    "hbdk": "4.7.5",
+    "hb_compile": "3.5.3",
+    "board_system": "4.0.5",
+    "note": "torch.onnx export at opset 17 (IR 8)."
+  },
+  "calibration": {
+    "set": "120 Places365-Standard validation images, one from each of 120 classes drawn with seed 0; calib.py writes their names to calib_ids.txt so the evaluation can leave them out",
+    "calibration_type": "default (the compiler's own search)",
+    "packer": "common/calib_pack.py, range [-2.12, 2.64] after the ImageNet normalisation"
+  },
+  "float_selection": {
+    "protocol": "eval_float.py on all 36,500 Places365 validation images",
+    "measured": {
+      "resnet18": {
+        "top1": 0.536,
+        "top5": 0.837,
+        "indoor_top1": 0.55,
+        "indoor_top5": 0.852
+      },
+      "resnet50": {
+        "top1": 0.546,
+        "top5": 0.849,
+        "indoor_top1": 0.558,
+        "indoor_top5": 0.865
+      },
+      "wideresnet18": {
+        "top1": 0.54,
+        "top5": 0.844,
+        "indoor_top1": 0.544,
+        "indoor_top5": 0.852
+      }
+    },
+    "note": "ResNet50 is best on every column and costs about 1 ms on the BPU, so there is nothing to trade."
+  },
+  "cosine": {
+    "A": 0.99,
+    "B": 1.0,
+    "C": 0.99,
+    "measured_output_quantised": 0.999371,
+    "note": "hb_compile's printed output cosine (calibration data). Every node on the BPU."
+  },
+  "task_metric": {
+    "name": "Places365 validation top-1 / top-5, all classes and the indoor subset",
+    "protocol": "The 36,380 validation images not used for calibration. Board: board_eval.py (BGR -> resize/crop -> NV12 -> .hbm -> BCDL Classifier). Float: eval_float.py --dump on the same images; the comparison is per image on the same set.",
+    "threshold": "board top-1 and top-5 within 0.5 points of float",
+    "measured": {
+      "board_int8": {
+        "top1": 0.5446,
+        "top5": 0.8461,
+        "indoor_top1": 0.5588,
+        "indoor_top5": 0.8612
+      },
+      "float": {
+        "top1": 0.5461,
+        "top5": 0.8495,
+        "indoor_top1": 0.5586,
+        "indoor_top5": 0.8654
+      },
+      "top1_agreement_board_vs_float": 0.9177
+    },
+    "note": "8% of images change their top-1 between float and board while accuracy does not move: those are images whose top two scenes are nearly tied, and 365-way scene labels are ambiguous by nature (office / office_cubicles / home_office). Top-5 is the more useful number."
+  },
+  "measured": {
+    "note": "S100P sw 4.0.5. hrt_model_exec perf, thread_num 1, 300 frames, min of 3 back-to-back runs on a board that was NOT quiet (a resident robot stack was running).",
+    "hbm_bytes": 26973800,
+    "latency_ms": 1.08,
+    "classify_ms": 1.32,
+    "classify_note": "Python classify() incl. set_input + infer + softmax/top-5, median over the validation run."
+  },
+  "board_verification": {
+    "status": "complete",
+    "note": "Built from this recipe and board-verified on the full held-out validation set. BCDL's board test (test_scene_office) checks the board's office_desk.jpg lands in an office scene."
+  }
+}

@@ -34,8 +34,8 @@ silence is not permission.
 |---|---|
 | **Redistribute, including commercially** | PP-OCRv6/v5 det·cls·rec (Apache-2.0 on code and every model card) · XFeat (weights committed in the Apache-2.0 repo) · Real-ESRGAN Compact (BSD-3, weights released by the copyright holder) · LingBot-Depth (Apache-2.0 on code and weights) · Depth-Anything-V2 **Small** · Silero VAD v6.2.3 (MIT on code and the published weights) |
 | **Redistribute, but non-commercial** | GLASS — MIT code and weights, but the checkpoint is trained on **MVTec AD (CC BY-NC-SA 4.0)**, so a redistributed build carries the same terms including **share-alike**. Does not reach a deployment retrained on your own parts · ViTPose-S — Apache-2.0 code, but the checkpoint is fine-tuned from **MAE (CC-BY-NC-4.0)** and trained on COCO-WholeBody · PIDNet-S — MIT code, but **Cityscapes** permits distributing trained models and bars commercial use of them in the same breath · YOLOP — MIT code and in-repo weights, but **BDD100K** limits commercial use to member organizations |
-| **Redistributable, with one thing worth checking** | Matcha-TTS zh-en — the model card declares Apache-2.0, but the training data is not disclosed and the author's earlier zh-en model was trained with a recipe built on the Baker corpus (BZNSYP, non-commercial); whether it is in this one is not stated · Vocos 16 kHz — Apache-2.0 card, training data undisclosed · LAS2 — MIT on code and weights, but the release was distilled from FoundationStereo, whose NVIDIA licence is research-only. That is upstream's compliance question rather than a term passed down · SPAN — Apache-2.0 by project statement, but the checkpoints ship from a separate file host with no terms attached to the artefact |
-| **Recipe only — copyleft** | YOLO26 / YOLOv8 / YOLOE (Ultralytics) — **AGPL-3.0**; commercial use needs Ultralytics' Enterprise licence |
+| **Redistributable, with one thing worth checking** | Matcha-TTS zh-en — the model card declares Apache-2.0, but the training data is not disclosed and the author's earlier zh-en model was trained with a recipe built on the Baker corpus (BZNSYP, non-commercial); whether it is in this one is not stated · Vocos 16 kHz — Apache-2.0 card, training data undisclosed · LAS2 — MIT on code and weights, but the release was distilled from FoundationStereo, whose NVIDIA licence is research-only. That is upstream's compliance question rather than a term passed down · SPAN — Apache-2.0 by project statement, but the checkpoints ship from a separate file host with no terms attached to the artefact · Places365 ResNet50 — CC BY on the weights, released by the dataset's own authors, but the images remain their owners' copyright and the dataset is now distributed for research through a request form |
+| **Recipe only — copyleft** | YOLO26 / YOLOv8 / YOLOE (Ultralytics) — **AGPL-3.0**; commercial use needs Ultralytics' Enterprise licence. The indoor YOLOE-26m build also carries class embeddings from the MobileCLIP2 text encoder Ultralytics distributes, whose terms were not reviewed |
 | **Recipe only — non-commercial weights** | SCRFD / ArcFace (insightface) · Depth-Anything-V2 **Base and up**; for a commercial build see the alternatives noted per model · PointPillars — Apache-2.0 code (OpenPCDet) but the checkpoint is **KITTI**-trained, and KITTI is CC BY-NC-SA |
 | **Unresolved — do not redistribute yet** | sherpa-onnx KWS zipformer zh-en 3M — sherpa-onnx is Apache-2.0, but the model ships as a release archive with no model-specific licence and nothing says what the zh-en model was trained on (its Chinese-only sibling is WenetSpeech) · NeuFlow v2 — Apache-2.0 code with the weights committed in the same repo, but trained on **FlyingThings3D**, whose terms are research-only and **silent about models trained on the data**. Silence is not permission · EdgeSAM (terms not reviewed) · OSNet — MIT code, but every ReID-useful checkpoint is trained on MSMT17 / Market-1501 under academic-only agreements and no upstream source says whether that reaches the weights |
 
@@ -69,6 +69,16 @@ it installs them under the names BCDL expects:
 ```bash
 BCDL_SRC_KWS=/path/to/kws_build BCDL_SRC_VAD=/path/to/vad_build \
 BCDL_SRC_MATCHA=/path/to/matcha_build BCDL_SRC_VOCOS=/path/to/vocos_build \
+  scripts/fetch_models.sh
+```
+
+**Places365 is not hosted either**, though its CC BY weights would allow it.
+Build [`places365`](models/places365/) (and the AGPL [`yoloe26_indoor`](models/yoloe26_indoor/))
+here; BCDL's fetch script picks both up from the build machine when pointed at
+this repo's `models/` directory:
+
+```bash
+BCDL_CONVERT_HOST=<build host> BCDL_SRC_BUILD=/path/to/bcdl-model-zoo/models \
   scripts/fetch_models.sh
 ```
 
@@ -129,9 +139,9 @@ metric in `expected.json` too.
 ## Status
 
 Every converted model in BCDL's catalogue now has a recipe. **A recipe being
-present does not mean it has been re-run** — eleven are `complete`, the rest
+present does not mean it has been re-run** — thirteen are `complete`, the rest
 reconstruct the method faithfully from the original conversion work (`recipe`).
-Of the `complete` ones, seven were board-verified end to end from the recipe;
+Of the `complete` ones, nine were board-verified end to end from the recipe;
 the four speech recipes were re-run from upstream to a compiled model and
 checked against the shipped, board-measured builds — Matcha-TTS on the board
 itself, the other three on the host. Each model's README states exactly how far it got, and
@@ -162,6 +172,8 @@ survived, the measured fields are `null` on purpose, never invented.
 | [`silero_vad`](models/silero_vad/) — voice activity | complete | the STFT has to come out of the graph: squared on the BPU, the power spans ~5000 and int16 loses every quiet bin. **The default calibration search is the second trap**: on a fresh set it picked KL and clipped the spectrum input at 1.8 against speech that reaches 13 — compiles clean, twice the worst-case error; the config pins `max`. The package's `safetensors` holds older weights than its ONNX. Also shows that **`hb_compile`'s printed output cosine is computed on calibration sample 0 alone** |
 | [`matcha_tts`](models/matcha_tts/) — TTS acoustic model | complete | rebuilt and **board-verified: output identical to the shipped builds** (max diff 0 on 19 sentences). A fixed-length export of stock Matcha is not the model: GroupNorm and an *added* 0/1 attention mask both depend on how much padding there is (log-mel off by up to **9.96**); rewritten to 8.5e-5. Token ids cannot be a graph input (the compiler quantised them to a range of 127 for 2190 ids); the embedding lookup moves to the CPU. int8 decoder: **99% CER** while UTMOS still scores it well |
 | [`vocos`](models/vocos/) — TTS vocoder | complete | cut at the head's log-magnitude and phase: compiled as published, the quantised `cos`/`sin` take the phase to cosine 0.58 (int8) / 0.97–0.99 (int16). Rebuild matches the shipped ONNX exactly and scores **0.53 dB** audible-cell spectral distance (shipped 0.54). int8 is 5.4 dB and mixed precision 4.5 dB — the error builds up over all eight blocks |
+| [`yoloe26_indoor`](models/yoloe26_indoor/) — indoor objects + masks, 99 classes | complete | YOLOE-26m with a fixed indoor vocabulary (ten navigation landmarks + household objects) folded into the head; BCDL's `InstanceSegmenter` decodes it. **Accepted on the task metric against the cosine gate**: box and mask-coefficient outputs report 0.96–0.97, yet board mAP50 on 1952 held-out Open Images indoor images is 0.484 against 0.478 float (and 0.481 for a supervised Open Images YOLOv8s) — int8 moves near-tied classes both ways instead. Scored with the Open Images verified-label rule, which a COCO-style evaluator gets wrong. Zero-shot limits measured, not assumed: monitors are a blind spot under every prompt tried, navigation classes score low. **AGPL-3.0 — recipe only** |
+| [`places365`](models/places365/) — scene classification | complete | CSAIL's Places365 ResNet50, 365 scenes with an indoor/outdoor flag. Board top-1 54.5% / top-5 84.6% on the 36,380 validation images not used for calibration (float 54.6% / 85.0%), all on the BPU at ~1 ms. Letterboxing it like the detectors costs 3.6 points top-1; resize-and-crop or a plain stretch does not. **CC BY weights — redistributable with attribution, not hosted** |
 
 Every model here is one BCDL has a decoder for and has run on the board. Not in
 this repo, by design: the **download-only** entries in BCDL's catalogue (Depth-

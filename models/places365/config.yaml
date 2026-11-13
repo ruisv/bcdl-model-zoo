@@ -1,0 +1,28 @@
+# Places365 ResNet50 scene classifier (CSAIL weights, CC BY), 224x224, nv12 input.
+# Output: logits [1,365]; class names in categories_places365.txt, indoor/outdoor
+# flag per class in IO_places365.txt (1 = indoor).
+#
+# Normalisation: the ONNX takes ImageNet-normalised RGB; the mean/std below is the
+# complete normalisation (fused into the .hbm). calib.py hands raw 0-255 RGB to
+# the packer, which applies these same values.
+model_parameters:
+  onnx_model: "places365_resnet50.onnx"
+  march: "nash-m"
+  working_dir: "./out_int8"
+  output_model_file_prefix: "places365_resnet50_nashm_224x224_nv12"
+input_parameters:
+  input_name: "images"
+  input_shape: "1x3x224x224"
+  input_type_train: "rgb"
+  input_type_rt: "nv12"
+  input_layout_train: "NCHW"
+  norm_type: "data_mean_and_scale"
+  mean_value: "123.675 116.28 103.53"
+  scale_value: "0.017124753831663668 0.01750700280112045 0.017429193899782137"
+calibration_parameters:
+  cal_data_dir: "/ws/cal_norm/images"
+  calibration_type: "default"
+compiler_parameters:
+  optimize_level: "O2"
+  compile_mode: "latency"
+  jobs: 32
