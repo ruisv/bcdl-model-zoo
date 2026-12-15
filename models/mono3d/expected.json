@@ -1,0 +1,109 @@
+{
+  "model": "mono3d_m3_384x1280_tsplit_nashm",
+  "upstream": "SMOKE head (lzccccc/SMOKE) on DINOv3 ViT-S/16 (timm vit_small_patch16_dinov3.lvd1689m) + the DINOv3 repo's DPT head as neck; trained in-house on KITTI object (Chen split train), 3 classes",
+  "task": "monocular 3-D detection: one image + camera intrinsics -> KITTI-style 3-D boxes (Car / Cyclist / Pedestrian)",
+  "input_shape": "1x3x384x1280",
+  "input_note": "featuremap, no_preprocess. The original image is warped to 1280x384 by scaling to the WIDTH and centring the height (SMOKE's transform, not a letterbox), then /255 and ImageNet mean/std, RGB. calib.py is the one definition; BCDL's compute_mono3d_feature_xform builds the same matrix.",
+  "outputs": {
+    "cls": "1x3x96x320 raw class logits, stride 4 (sigmoid + clamp on the host)",
+    "reg": "1x8x96x320 raw regression: depth offset, projected-centre offset (2), size offsets (3, sigmoid - 0.5 on the host), orientation sin/cos (2, L2-normalised on the host)",
+    "note": "SMOKE's in-graph activations export as ScatterND, which the BPU does not take; BCDL's decodeMono3d re-applies all three."
+  },
+  "quantisation": "mixed: all_node_type int16, with 336 node inputs on 271 nodes int8 (widths.py: ViT linear weights, q / k^T / v into the attention matmuls, attention output into proj, GELU +1, patch embedding, DPT taps and neck, head conv weights)",
+  "march": "nash-m",
+  "licence": {
+    "tier": "C — recipe only, no redistributable binary",
+    "detail": "The checkpoint is an in-house training on KITTI, which is CC BY-NC-SA 3.0, so the weights and any .hbm compiled from them are non-commercial. It starts from Meta's DINOv3 ViT-S/16 weights under the DINOv3 License, which asks for the licence text and a 'Built with DINOv3' notice with any redistributed derivative and excludes military, weapons and other trade-controlled uses. SMOKE's code is MIT. Neither the checkpoint nor the .hbm is distributed; the recipe is.",
+    "redistributable": false,
+    "commercial": false,
+    "reviewed": "2026-12-12"
+  },
+  "toolchain": {
+    "openexplorer": "3.7.0",
+    "hbdk": "4.7.5",
+    "board_system": "4.0.5",
+    "note": "The host HBDK and the board HBRT must match; 3.7.0 host pairs with 4.0.5 board."
+  },
+  "cosine": {
+    "note": "Board outputs against the float ONNX's outputs over all 3769 KITTI val frames (inputs preprocessed on the host). Reported because the other recipes do, and as a warning: the unsplit builds pass any usual cosine gate while biasing depth by -0.35 m.",
+    "shipped_cls": 0.99958,
+    "shipped_reg": 0.9993,
+    "unsplit_int16_cls": 0.99732,
+    "unsplit_int16_reg": 0.99603,
+    "unsplit_same_widths_cls": 0.99697,
+    "unsplit_same_widths_reg": 0.99558
+  },
+  "task_metric": {
+    "name": "KITTI val (Chen split, 3769 frames), Car, AP3D / APBEV / AP2D / AOS at IoU 0.7, 40 recall points",
+    "protocol": "board_eval.py on the board — original PNG + calib P2, BCDL's preprocessing, Mono3dDetector.detect (BPU + BCDL's C++ decode) at conf_thresh 0.01 — then kitti_ap.py (traveller59/kitti-object-eval-python) on the host. Compare builds through this path only: upstream SMOKE's decoder has a true-division bug in select_topk and reads lower.",
+    "threshold": "every metric at or above the all-int16 build of the unsplit graph, through the same path",
+    "measured": "3D 10.15 / 6.89 / 5.97, BEV 18.34 / 12.20 / 10.73, 2D 88.39 / 80.72 / 75.01, AOS 87.94 / 79.64 / 73.61 (easy / moderate / hard). At score > 0.25: 3D 10.15 / 7.02 / 6.12.",
+    "reference_int16_unsplit": "3D 7.82 / 5.53 / 4.71, BEV 14.18 / 9.88 / 8.14, 2D 83.77 / 76.65 / 69.38, AOS 82.97 / 75.48 / 68.00",
+    "deployment_threshold_note": "At score > 0.25 (BCDL's default) the ordering is the same; kitti_ap.py --min-score 0.25.",
+    "standing_check": "BCDL tests/test_mono3d_board_py.py on the staged KITTI frame 000736 (val split): every clearly visible car within 50 m found within 0.5 m + 5% of its range, heading within 0.5 rad on all but one (see board_verification.trap)."
+  },
+  "measured": {
+    "note": "S100P, back-to-back interleaved rounds through BCDL's Engine, min of 60 runs (3 rounds of 20); the board was running its usual resident workload.",
+    "hbm_bytes": 187692936,
+    "latency_ms": {
+      "shipped": 84.4,
+      "int16_unsplit": 256.9
+    },
+    "end_to_end_ms": {
+      "preprocess": 13.7,
+      "detect_bpu_plus_decode": 87.5,
+      "note": "Median over KITTI val through board_eval.py, measured on the first (val-calibrated) build of this recipe, which runs at the same speed (84.2 vs 84.4 ms back-to-back). Preprocessing is OpenCV on the CPU (warp + normalise at 1280x384)."
+    },
+    "operators": 1208,
+    "all_on_bpu": true
+  },
+  "rejected_builds": [
+    {
+      "name": "all-int16 (set_all_nodes_int16) on the unsplit graph — the build that was deployed before this recipe",
+      "why": "257.3 ms, and the depth is biased -0.35 m against the float model because the 5 prefix tokens (~1800) set the int16 step for every token. Through BCDL: 3D 7.82 / 5.53 / 4.71."
+    },
+    {
+      "name": "compiler-default int8",
+      "why": "65 ms and no detections at any threshold down to 0.05: the heatmap logits collapse."
+    },
+    {
+      "name": "this recipe's bit widths without the token split",
+      "why": "83.1 ms (1 ms faster than shipped) and the -0.36 m depth bias of the int16 build comes back; through upstream's decoder 3D 6.82 / 4.70 / 3.90 against the split build's 9.56 / 5.85 / 5.03."
+    },
+    {
+      "name": "the token split with the attention-matmul inputs kept int16",
+      "why": "Measured on the earlier rewritten graph (the rewrite-chain entry below), split the same way: 152.9 ms against 90.9 ms for the same accuracy (through upstream's decoder 3D 8.97 / 5.70 / 4.88 against 8.99 / 5.81 / 5.02 with them int8)."
+    },
+    {
+      "name": "MLP inputs int8 as well",
+      "why": "Measured on the earlier rewritten graph, split: 2 ms faster and about half a point of moderate 3D AP lost (7.52 / 5.35 / 4.57 against 8.99 / 5.81 / 5.02, through upstream's decoder)."
+    },
+    {
+      "name": "the full rewrite chain from an earlier hand-built quantiser (LayerNorm as primitives, folded LayerScale and attention scale, per-column weight scaling)",
+      "why": "Same accuracy under hb_compile, 1986 operators instead of 1208, 7 ms slower (91.0 ms). Those rewrites made a QDQ graph acceptable to the compiler; hb_compile's own lowering does not need them."
+    },
+    {
+      "name": "clipping the prefix tokens' ranges instead of splitting them",
+      "why": "Clipped to the 99.99th percentile, 3D AP goes to zero in simulation: the registers are attention sinks and their large values are what they are for."
+    }
+  ],
+  "graph_rewrites": [
+    {
+      "op": "token split (token_split.py): prefix (5) and patch (1920) tokens as separate residual streams; per-token ops cloned per stream; concatenated only for the attention core, sliced back after it; DPT taps read the patch stream",
+      "why": "Gives the patch tokens their own quantisation scales. This is the rewrite that removes the depth bias.",
+      "verified": "Exact in float: max |difference| 2.1e-5 on cls (range 12.6), 5.2e-6 on reg. The compiled model runs all 1208 of its operators on the BPU."
+    },
+    {
+      "op": "qkv split (qkv_split.py): fused qkv -> q, k, v MatMuls; attention scale folded into Wq and Wk",
+      "why": "0.9 ms. No accuracy change: hb_compile already calibrates q, k^T and v separately at the matmul inputs, and the decoded boxes are identical with or without it.",
+      "verified": "Exact in float (checked together with the token split by export.py)."
+    },
+    {
+      "op": "raw heads: the graph ends at the class and regression convolutions",
+      "why": "SMOKE's in-place activations export as ScatterND.",
+      "verified": "BCDL's decode re-applies them and reproduces upstream SMOKE's post-processor box for box on stored logits (BCDL tests/test_mono3d_py.py), except for upstream's select_topk division bug, where BCDL floors."
+    }
+  ],
+  "rebuild": {"note": "Re-run end to end on 2026-12-12 with OE 3.7.0: export.py from the checkpoint (graph functionally identical to the earlier hand-run export: same nodes, same weights, outputs bit-identical on a real image; only some auto-generated constant names differ), widths.py --check (336 inputs on 271 nodes, matches config.yaml), calib.py on 200 train-split images, compile.sh. Calibration ~30 min on an RTX 4090, compile ~25 min.", "first_build": "Calibrated on 200 KITTI val images: 3D 9.73 / 6.81 / 5.85, BEV 18.48 / 12.18 / 10.60, 2D 88.76 / 80.60 / 74.80 — the same within noise. Replaced because the evaluation images should not set the ranges."},
+  "board_verification": {"note": "Compiled from this recipe and run on an S100P: full KITTI val through BCDL (task_metric), back-to-back latency against the int16 build, and BCDL's standing check on frame 000736.", "trap": "One car on that frame (30.7 m) is a heading borderline: right on the val-calibrated build, turned around on the int16 build, about 2 rad off on the shipped build, while full-val AOS is the same for both split builds. A per-car heading gate on a single frame measures that car, not the build; the standing check allows one."}
+}
