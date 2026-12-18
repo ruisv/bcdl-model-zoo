@@ -1,0 +1,80 @@
+{
+  "model": "depth_anything_v2_vits_nashm_686x518",
+  "upstream": "Depth Anything V2 Small (ViT-S/14 + DPT), ONNX export by fabio-sim/Depth-Anything-ONNX at commit 9abf814",
+  "task": "monocular relative depth (inverse depth, larger is nearer, scale and shift unknown per image)",
+  "input_shape": "1x3x518x686 (image, RGB, ImageNet-normalised, float32)",
+  "output_shape": "1x518x686 (depth, float32)",
+  "tokens": 1814,
+  "quantisation": "int16 with int8 on 246 node inputs (widths.py), max calibration (hb_compile's default search)",
+  "march": "nash-m",
+  "licence": {
+    "tier": "redistributable with one thing worth checking",
+    "detail": "Depth Anything V2 Small is Apache-2.0 on code and weights; Base, Large and Giant are CC-BY-NC-4.0 and this recipe's binary must not be built from them for redistribution. The ONNX exporter repository is Apache-2.0. The one thing worth checking is the calibration set, which includes nuScenes (CC BY-NC-SA 4.0) and KITTI (CC BY-NC-SA 3.0): they set only the per-tensor quantisation thresholds, and no image ships with the .hbm or can be recovered from it, so the build is published under the weights' Apache-2.0. A stricter reading of those terms is served by calibrating on other images.",
+    "redistributable": true,
+    "commercial": "check",
+    "reviewed": "2026-12-18",
+    "hosted": "https://huggingface.co/ruisv/bcdl-depth-anything-v2"
+  },
+  "toolchain": {
+    "openexplorer": "3.7.0",
+    "hbdk": "4.7.5",
+    "board_system": "4.0.5",
+    "note": "The host HBDK and the board HBRT must match; 3.7.0 host pairs with 4.0.5 board."
+  },
+  "export": {
+    "upstream_onnx_sha256": "8d8d25193d82449ee076da74908c3990b8f60d1eb23cb3e2255029883a4921c6",
+    "upstream_onnx_exported_with": "PyTorch 2.7.0, opset 17, dynamic batch / height / width",
+    "static_vs_dynamic_max_abs_err": 1.67e-06,
+    "nodes": 493,
+    "reproduced": "export.py rerun on the convert host gives an ONNX byte-identical to the shipped build's input"
+  },
+  "calibration": {
+    "samples": 200,
+    "source": "nuScenes 70 (six cameras) + KITTI training 60 + OIV7 indoor 70, one seeded shuffle; centre crop to 686:518, INTER_CUBIC",
+    "method": "max (hb_compile's default search). Percentile calibration clips the class token: see README",
+    "reproduced": "calib.py rerun on the same datasets reproduces all 200 samples and all 250 evaluation images bit for bit"
+  },
+  "measured": {
+    "note": "Board outputs against the float ONNX on 250 evaluation images (nuScenes 80, KITTI 80, OIV7 indoor 90) that calibration does not use; per-image least-squares scale+shift alignment; AbsRel and delta1 over pixels >= 5% of the image's p99. Latency: RDK S100P, BCDL's Python Engine on the vendor runtime as shipped (libdnn, BCDL's CPU kernels off), back to back with the builds alternating, median of 60.",
+    "date": "2026-12-18",
+    "absrel_vs_fp32": 0.024,
+    "delta1_vs_fp32": 0.994,
+    "pearson_mean": 0.9993,
+    "pearson_min": 0.99,
+    "cosine_mean": 0.99976,
+    "latency_ms": 34.8,
+    "vendor_zoo_build_latency_ms": 105.2,
+    "hbm_bytes": 97255888,
+    "latency_ms_bcdl_default_runtime": 34.6,
+    "vendor_zoo_build_latency_ms_bcdl_default_runtime": 99.7,
+    "board_outputs": "byte-identical to the build first measured on 2026-12-13 (same config under its development name)"
+  },
+  "alternatives_measured": [
+    {
+      "name": "all-int16, max calibration",
+      "latency_ms": 47.2,
+      "absrel": 0.018,
+      "delta1": 0.997,
+      "pearson_min": 0.997,
+      "note": "the higher-fidelity choice; the hardest (indoor, low dynamic range) image has delta1 0.87 against 0.71"
+    },
+    {
+      "name": "these bit widths + prefix-token split",
+      "latency_ms": 36.0,
+      "absrel": 0.023,
+      "delta1": 0.995,
+      "pearson_min": 0.993,
+      "note": "same mean; the split is optional on this model"
+    }
+  ],
+  "rejected_builds": [
+    {
+      "name": "the vendor zoo configuration on this graph: all_node_type int16, max_percentile 0.99999",
+      "latency_ms": 350.6,
+      "absrel": 0.071,
+      "delta1": 0.945,
+      "why": "The p99.999 threshold clips the class token (one of 1814 tokens, the largest, an attention sink) to a fifth or a sixth of its value from block 3 on; residual-stream cosine 0.90-0.96, Pearson near 0 on some images. Three of its Resizes (refinenet1, refinenet2 and the head's), int16, also run on the CPU: 351 ms against a 39 ms static estimate (58 ms with BCDL's CPU kernels).",
+      "latency_ms_with_bcdl_cpu_kernels": 58.3
+    }
+  ]
+}
