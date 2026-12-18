@@ -54,6 +54,10 @@ and no x86 host can skip all of this:
 | [`ruisv/bcdl-lingbot-depth`](https://huggingface.co/ruisv/bcdl-lingbot-depth) | [`lingbot_depth`](models/lingbot_depth/) | Apache-2.0 |
 | [`ruisv/bcdl-superres`](https://huggingface.co/ruisv/bcdl-superres) | [`superres`](models/superres/) + [`span`](models/span/) | BSD-3 / Apache-2.0 |
 | [`ruisv/bcdl-xfeat`](https://huggingface.co/ruisv/bcdl-xfeat) | [`xfeat`](models/xfeat/) | Apache-2.0 |
+| [`ruisv/bcdl-places365`](https://huggingface.co/ruisv/bcdl-places365) | [`places365`](models/places365/) | CC BY (attribution) |
+| [`ruisv/bcdl-silero-vad`](https://huggingface.co/ruisv/bcdl-silero-vad) | [`silero_vad`](models/silero_vad/) | MIT |
+| [`ruisv/bcdl-matcha-tts`](https://huggingface.co/ruisv/bcdl-matcha-tts) | [`matcha_tts`](models/matcha_tts/) | Apache-2.0 |
+| [`ruisv/bcdl-vocos`](https://huggingface.co/ruisv/bcdl-vocos) | [`vocos`](models/vocos/) | Apache-2.0 |
 | [`ruisv/bcdl-glass-bottle`](https://huggingface.co/ruisv/bcdl-glass-bottle) | [`glass`](models/glass/) | **CC BY-NC-SA 4.0** |
 | [`ruisv/bcdl-vitpose-wholebody`](https://huggingface.co/ruisv/bcdl-vitpose-wholebody) | [`vitpose`](models/vitpose/) | **non-commercial** |
 | [`ruisv/bcdl-pidnet`](https://huggingface.co/ruisv/bcdl-pidnet) | [`pidnet`](models/pidnet/) | **non-commercial** |
@@ -61,22 +65,17 @@ and no x86 host can skip all of this:
 
 BCDL's `scripts/fetch_models.sh` pulls these automatically.
 
-**The speech models are not hosted yet** — wake word
-([`kws_zipformer`](models/kws_zipformer/)), VAD ([`silero_vad`](models/silero_vad/)),
-and the TTS pair ([`matcha_tts`](models/matcha_tts/) + [`vocos`](models/vocos/)).
-Build them here, then point BCDL's fetch script at the output directories and
-it installs them under the names BCDL expects:
+**The wake-word model is not hosted** ([`kws_zipformer`](models/kws_zipformer/)):
+its licence is unresolved. Build it here, then point BCDL's fetch script at the
+output directory and it installs it under the names BCDL expects:
 
 ```bash
-BCDL_SRC_KWS=/path/to/kws_build BCDL_SRC_VAD=/path/to/vad_build \
-BCDL_SRC_MATCHA=/path/to/matcha_build BCDL_SRC_VOCOS=/path/to/vocos_build \
-  scripts/fetch_models.sh
+BCDL_SRC_KWS=/path/to/kws_build scripts/fetch_models.sh
 ```
 
-**Places365 is not hosted either**, though its CC BY weights would allow it.
-Build [`places365`](models/places365/) (and the AGPL [`yoloe26_indoor`](models/yoloe26_indoor/))
-here; BCDL's fetch script picks both up from the build machine when pointed at
-this repo's `models/` directory:
+**Neither is the AGPL indoor detector** ([`yoloe26_indoor`](models/yoloe26_indoor/)).
+Build it here; BCDL's fetch script picks it up from the build machine when
+pointed at this repo's `models/` directory:
 
 ```bash
 BCDL_CONVERT_HOST=<build host> BCDL_SRC_BUILD=/path/to/bcdl-model-zoo/models \
@@ -174,7 +173,7 @@ survived, the measured fields are `null` on purpose, never invented.
 | [`matcha_tts`](models/matcha_tts/) — TTS acoustic model | complete | rebuilt and **board-verified: output identical to the shipped builds** (max diff 0 on 19 sentences). A fixed-length export of stock Matcha is not the model: GroupNorm and an *added* 0/1 attention mask both depend on how much padding there is (log-mel off by up to **9.96**); rewritten to 8.5e-5. Token ids cannot be a graph input (the compiler quantised them to a range of 127 for 2190 ids); the embedding lookup moves to the CPU. int8 decoder: **99% CER** while UTMOS still scores it well |
 | [`vocos`](models/vocos/) — TTS vocoder | complete | cut at the head's log-magnitude and phase: compiled as published, the quantised `cos`/`sin` take the phase to cosine 0.58 (int8) / 0.97–0.99 (int16). Rebuild matches the shipped ONNX exactly and scores **0.53 dB** audible-cell spectral distance (shipped 0.54). int8 is 5.4 dB and mixed precision 4.5 dB — the error builds up over all eight blocks |
 | [`yoloe26_indoor`](models/yoloe26_indoor/) — indoor objects + masks, 99 classes | complete | YOLOE-26m with a fixed indoor vocabulary (ten navigation landmarks + household objects) folded into the head; BCDL's `InstanceSegmenter` decodes it. **Accepted on the task metric against the cosine gate**: box and mask-coefficient outputs report 0.96–0.97, yet board mAP50 on 1952 held-out Open Images indoor images is 0.484 against 0.478 float (and 0.481 for a supervised Open Images YOLOv8s) — int8 moves near-tied classes both ways instead. Scored with the Open Images verified-label rule, which a COCO-style evaluator gets wrong. Zero-shot limits measured, not assumed: monitors are a blind spot under every prompt tried, navigation classes score low. **AGPL-3.0 — recipe only** |
-| [`places365`](models/places365/) — scene classification | complete | CSAIL's Places365 ResNet50, 365 scenes with an indoor/outdoor flag. Board top-1 54.5% / top-5 84.6% on the 36,380 validation images not used for calibration (float 54.6% / 85.0%), all on the BPU at ~1 ms. Letterboxing it like the detectors costs 3.6 points top-1; resize-and-crop or a plain stretch does not. **CC BY weights — redistributable with attribution, not hosted** |
+| [`places365`](models/places365/) — scene classification | complete | CSAIL's Places365 ResNet50, 365 scenes with an indoor/outdoor flag. Board top-1 54.5% / top-5 84.6% on the 36,380 validation images not used for calibration (float 54.6% / 85.0%), all on the BPU at ~1 ms. Letterboxing it like the detectors costs 3.6 points top-1; resize-and-crop or a plain stretch does not. **CC BY weights — hosted on Hugging Face, with attribution** |
 | [`mono3d`](models/mono3d/) — monocular 3-D detection | complete | rebuilt end to end from the checkpoint and **board-verified on all 3769 KITTI val frames through BCDL**: R40 3D 10.15 / 6.89 / 5.97 at **84.4 ms**, against 7.82 / 5.53 / 4.71 at 256.9 ms for the all-int16 build. The int16 build's loss is not the bit width: DINOv3's **5 prefix tokens (cls + 4 registers) reach ~1800** while the patch tokens stay under ~100, so one scale per tensor makes the int16 step too coarse for the patch tokens' depth — compiles clean, 2-D boxes fine, **depth −0.35 m on average**, and output cosine 0.997 / 0.996 that passes any gate. Splitting the prefix tokens into their own residual stream (exact in float) removes the bias; then **q / kᵀ / v into the attention matmuls can go int8**, which is where the 3× comes from. **KITTI-trained in-house weights — recipe only** |
 | [`depth_anything_v2`](models/depth_anything_v2/) — monocular depth | complete | rebuilt from the upstream ONNX and **board-verified** on 250 held-out images (nuScenes, KITTI, OIV7 indoor): AbsRel 0.024 / δ1 0.994 against float at **34.8 ms**, against 105 ms for the vendor zoo build. The zoo's configuration, applied to this graph, clips the **class token** with its percentile calibration: one of 1814 tokens and the largest, an attention sink, held to a fifth of its value from block 3 on (residual cosine 0.90–0.96). Max calibration holds it, so unlike `mono3d` no token split is needed. OpenExplorer 3.7.0 runs three large int16 Resizes on the CPU (351 ms; 58 ms with BCDL's CPU kernels); int8 inputs keep them on the BPU. **Hosted** on Hugging Face |
 

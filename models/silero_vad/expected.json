@@ -15,7 +15,8 @@
     "detail": "MIT for the code and for the published weights (the ONNX release this build is converted from). The training data is not disclosed, so there is no data chain to inherit a restriction from. Calibration data (AISHELL-1, Apache-2.0; MUSAN, CC BY 4.0) only sets quantisation thresholds and is not distributed.",
     "redistributable": true,
     "commercial": true,
-    "reviewed": "2026-11-03"
+    "reviewed": "2026-11-03",
+    "hosted": "https://huggingface.co/ruisv/bcdl-silero-vad"
   },
   "toolchain": {
     "openexplorer": "3.7.0",

@@ -6,7 +6,8 @@
     "detail": "Code MIT. The upstream README releases the pretrained Places365-CNN weights under CC BY (attribution: link the paper or the Places project page) — and that grant comes from the dataset's own authors, so the usual weights-vs-training-data gap is theirs to close, not a third party's. Two things remain: the README also says the copyright of the images belongs to the image owners, and the dataset itself is now distributed only for research, through a request form. Attribution is required on any redistribution.",
     "redistributable": "yes, CC BY (attribution)",
     "commercial": "CC BY permits it; check the image-copyright note before relying on that",
-    "reviewed": "2026-11-13"
+    "reviewed": "2026-11-13",
+    "hosted": "https://huggingface.co/ruisv/bcdl-places365"
   },
   "input_shape": "1x3x224x224",
   "input_type_rt": "nv12",

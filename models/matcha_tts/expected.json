@@ -28,7 +28,8 @@
     "tier": "redistributable per the model card, with one thing worth checking (the training data)",
     "detail": "The ModelScope model card declares Apache-2.0; the Matcha-TTS code is MIT. The training data is not disclosed: the card says mixed Chinese-English data, fine-tuned from the same author's earlier zh-en model, which was trained with icefall's baker_zh recipe. Whether that recipe's Baker corpus (BZNSYP, non-commercial) is in the data is not stated. Check before a commercial build. tokens.txt and lexicon.txt come from the sherpa-onnx packaging of the same model.",
     "redistributable": true,
-    "commercial": "check the training data"
+    "commercial": "check the training data",
+    "hosted": "https://huggingface.co/ruisv/bcdl-matcha-tts"
   },
   "toolchain": {
     "openexplorer": "3.7.0",

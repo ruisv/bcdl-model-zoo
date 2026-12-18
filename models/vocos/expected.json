@@ -15,7 +15,8 @@
     "detail": "The vocos-16khz-univ model card (published with Matcha-TTS zh-en by the same author) declares Apache-2.0, and the Vocos architecture and code are MIT. Both allow redistribution, including commercially. The thing to check is the training data, which is undisclosed — for this vocoder and for the Matcha acoustic model it is paired with, whose card says only 'mixed Chinese-English data'. That is a gap, not a known restriction; look at it before a commercial build.",
     "redistributable": true,
     "commercial": "check",
-    "reviewed": "2026-11-03"
+    "reviewed": "2026-11-03",
+    "hosted": "https://huggingface.co/ruisv/bcdl-vocos"
   },
   "toolchain": {
     "openexplorer": "3.7.0",
