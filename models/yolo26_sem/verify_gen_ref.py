@@ -5,9 +5,8 @@ outside the container, to produce the input .npy files this reads).
 
 Loads the NV12 + RGB float inputs verify_prep.py wrote and runs both the
 float ONNX and the quantised .bc, saving each output and printing layer A
-(quantisation fidelity, .bc vs onnx). See ../../docs (project
-docs/10-accuracy-verification.md, private) or
-[[accuracy-verification-method]] for the three-layer method this belongs to.
+(quantisation fidelity, .bc vs onnx). Layers B (board .hbm vs .bc) and C
+(board .hbm vs float onnx) come from verify_cmp.py on the board.
 
 Usage (cwd = this model's directory, inside the OE docker):
     python3 verify_gen_ref.py --ref ./out_verify --model-dir ./out

@@ -18,6 +18,15 @@
 # get to 96% at identical latency/memory. See README.md for the full
 # int8-vs-int16-vs-domain table and how the agreement was measured.
 #
+# One exception to int16: the input of the final Resize (the 8x bilinear
+# upsample of the 19 class logits to 640x640) is int8. With an int16 input
+# that one node stays on the BPU but takes ~31 ms of the model's 33.6 ms on an
+# S100P -- the compiler's own estimate for the whole graph is 7.3 ms, so its
+# report does not show it. With the int8 input the model runs in 2.4 ms and
+# its class map agrees with the float model as before (96.1% vs 96.0% on the
+# held-out frame). quant_config below is set_all_nodes_int16 plus that one
+# node input.
+#
 # Normalisation: the ONNX expects RGB in [0,1]; Ultralytics does NOT bake
 # /255 into this head either (verified: `images` feeds straight into the
 # first Conv), so data_scale 1/255 is the complete normalisation, the same
@@ -39,7 +48,7 @@ input_parameters:
 calibration_parameters:
   cal_data_dir: "/ws/cal_norm/images"
   calibration_type: "default"
-  optimization: "set_all_nodes_int16"
+  quant_config: {"model_config": {"all_node_type": "int16"}, "node_config": {"/model.17/Resize": {"input0": "int8"}}}
 compiler_parameters:
   optimize_level: "O2"
   compile_mode: "latency"

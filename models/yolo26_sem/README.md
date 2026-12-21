@@ -7,7 +7,7 @@ export time — see `export.py`.
 
 | build | BCDL consumes | note |
 |---|---|---|
-| `yolo26n_sem_nashm_640x640_nv12.hbm` (int16) | one dense-logit tensor `[1,19,640,640]`; BCDL argmaxes | AGPL — **recipe only, no binary** |
+| `yolo26n_sem_nashm_640x640_nv12.hbm` (int16; int8 into the final upsample) | one dense-logit tensor `[1,19,640,640]`; BCDL argmaxes | AGPL — **recipe only, no binary** |
 
 **Licence: AGPL-3.0.** Same terms as `../yolo26/`: recipe only, build your own
 `.hbm` from your own licensed weights.
@@ -52,23 +52,47 @@ this repo ends in a handful of numbers (box coordinates, class scores that get
 thresholded) where this kind of noise washes out; this one's output *is* a
 per-pixel decision, so it doesn't.
 
-`optimization: set_all_nodes_int16` (see `config.yaml`) fixes most of it, and
-switching the PTQ calibration set to the model's actual training domain fixes
-almost all of the rest:
+int16 everywhere fixes most of it, and switching the PTQ calibration set to
+the model's actual training domain fixes almost all of the rest. Latency is
+the BPU time on an RDK S100P, measured (`bpurt-run perf`, median of 100 runs):
 
-| build | calibration | cosine (bc vs float onnx, real image) | pixel argmax agreement | FPS / latency | DDR |
-|---|---|---|---|---|---|
-| int8 (`config_int8.yaml`, NOT shipped) | 22 nuScenes CAM_FRONT frames | 0.9867 | **61%** | 809 / 1.24ms | 37 MB |
-| int16 | 22 nuScenes CAM_FRONT frames | 0.9948 | **85%** | 137 / 7.28ms | 183 MB |
-| int16 (`config.yaml`, **shipped**) | 24 real Cityscapes val frames | 0.9956 | **96%** | 137 / 7.28ms | 183 MB |
+| build | calibration | cosine (bc vs float onnx, real image) | pixel argmax agreement | BPU latency |
+|---|---|---|---|---|
+| int8 (`config_int8.yaml`, NOT shipped) | 22 nuScenes CAM_FRONT frames | 0.9867 | **61%** | 1.69 ms |
+| int16 | 22 nuScenes CAM_FRONT frames | 0.9948 | **85%** | 33.6 ms |
+| int16 | 24 real Cityscapes val frames | 0.9956 | **96%** | 33.6 ms |
+| int16, int8 into the final upsample (`config.yaml`, **shipped**) | 24 real Cityscapes val frames | 0.9948 | **96%** | **2.43 ms** |
 
-int16 costs ~6× the latency and ~5× the DDR footprint of int8 — expected for
-a full-int16 graph (see the project's mixed-precision rule: sparse int16
-islands cost more in requant traffic than they save, so a small model like
-this one goes all-int16 rather than mixed). 137 FPS / 7.3ms is still
-comfortably real-time for a 640×640 segmentation task. Calibration domain
-costs nothing at all — same compile settings, same latency/DDR, only the 24
-input images changed.
+The two all-int16 rows have the same compile settings; only the calibration
+images differ, and calibration domain costs nothing in latency.
+
+### The final upsample needs an int8 input
+
+**An earlier version of this recipe quoted `hb_compile`'s performance report
+(137 FPS / 7.3 ms for the all-int16 build) instead of a measurement.** On the
+board the all-int16 build takes 33.6 ms — `bpurt-run perf`, the vendor's
+`hrt_model_exec` and libdnn agree — and about 31 ms of it is one node: the
+final 8× bilinear `Resize` that takes the 19 class logits from 80×80 to
+640×640, with an int16 input. It stays on the BPU, so nothing in the compile
+output flags it, and the compiler's estimate does not see the cost.
+
+Giving that one node input an int8 type (`quant_config` in `config.yaml`;
+every other node stays int16, the classifier conv in front of it included —
+only its output is rounded to int8 for the upsample) takes the model to
+**2.43 ms, 13.8× faster, with the same accuracy**: on the held-out Cityscapes
+frame 96.1% pixel agreement with the float model (96.0% all-int16), on eight
+nuScenes CAM_FRONT frames 94.8% (94.9%), and 99.3% of pixels the same class as
+the all-int16 build's. Measured on the same board, same inputs.
+
+Two other ways out were tried and are worse:
+
+- Cutting the final `Resize` off and upsampling on the CPU: 1.47 ms on the
+  BPU, but the CPU then interpolates 19 channels to 640×640 before the argmax,
+  and BCDL would need a different decode.
+- Appending an `ArgMax`, so the BPU returns class ids instead of 31 MB of
+  logits: the compiler splits the ArgMax between BPU and CPU, keeps the int16
+  `Resize`, and the model takes 30.9 ms (on libdnn; bpurt does not run its
+  s16→s64 `Cast`).
 
 **Two separate fixes, two separate causes.** YOLO26n-sem is pretrained on
 Cityscapes (German urban street scenes, 19 classes). The recipe first
@@ -107,29 +131,34 @@ python export.py --weights yolo26n-sem.pt --output yolo26n_sem_bpu.onnx --imgsz 
 #    the `image` column's bytes to files and point --images at that directory.
 python calib.py --config config.yaml --images /path/to/cityscapes_frames --limit 30
 
-# 3. compile (int16 -- see config.yaml; config_int8.yaml is kept only as the
-#    documented cautionary example, not something to ship)
+# 3. compile (int16 with an int8 input into the final upsample -- see
+#    config.yaml; config_int8.yaml is kept only as the documented cautionary
+#    example, not something to ship)
 ./compile.sh --config config.yaml --gpu 1
 ```
 
 ## Verification
 
-Three-layer cosine (see [[accuracy-verification-method]]):
+Three-layer cosine — quantisation (A), execution (B), end to end (C):
 `verify_prep.py` (outside the OE docker, needs cv2) letterboxes a real image
 and writes the NV12 + normalised-RGB feeds; `verify_gen_ref.py` (inside the OE
 docker, needs `horizon_tc_ui`) runs the float ONNX and the quantised `.bc` on
 that same input and prints layer A; `verify_cmp.py` (on the S100P board) feeds
 the same NV12 planes through the compiled `.hbm` and prints layers B and C.
 
-Measured (shipped int16 build, calibrated on real Cityscapes frames, real
-held-out nuScenes CAM_FRONT frame -- a held-out image from a domain the model
-was NOT calibrated on, deliberately, since that is the harder check):
+Measured (shipped build, calibrated on real Cityscapes frames, real held-out
+nuScenes CAM_FRONT frame -- a held-out image from a domain the model was NOT
+calibrated on, deliberately, since that is the harder check; the held-out
+Cityscapes frame in brackets):
 
 | layer | meaning | measured |
 |---|---|---|
-| A — quantisation fidelity | `.bc` vs float onnx | cosine 0.9956 |
+| A — quantisation fidelity | `.bc` vs float onnx | cosine 0.9948 (0.9955) |
 | B — execution consistency | board `.hbm` vs `.bc` | cosine 1.0, **bit-identical** |
-| C — end-to-end | board `.hbm` vs float onnx | cosine 0.9956 |
+| C — end-to-end | board `.hbm` vs float onnx | cosine 0.9948 (0.9955) |
+
+The all-int16 build measured 0.9956 on the same nuScenes frame; its class
+maps and this build's agree as closely with the float model's (see above).
 
 B being exact says the board runtime agrees with the host simulation, so the
 whole int8→int16→calibration-domain story above lives entirely in
@@ -143,5 +172,6 @@ run through BCDL's actual `Segmenter` on a real S100P board
 (`tests/test_board_models.py::test_semantic_seg_cityscapes_yolo26`) producing
 a coherent segmentation on a real Cityscapes photo. Both open items from the
 first pass — int8 vs int16, and calibration domain — are closed: shipped
-build is int16, calibrated on 24 real Cityscapes validation frames, 96%
-pixel-level argmax agreement with the float model on a held-out image.
+build is int16 with an int8 input into the final upsample, calibrated on 24
+real Cityscapes validation frames, 96% pixel-level argmax agreement with the
+float model on a held-out image, 2.43 ms on the BPU.
