@@ -14,8 +14,12 @@ Two calibration jobs, selected by --part:
   --part decoder --config config_decoder_{sp1,bp2}.yaml
       The interesting case: THREE inputs, and they are NOT independent.
         image_embeddings [1,256,64,64]  <- run the real encoder on each calib image
-        point_coords     [1,N,2]        <- prompts sampled in the 1024 frame
         point_labels     [1,N]          <- fixed per build (sp1 {1}; bp2 {2,3})
+        point_pe         [1,N,256]      <- prompt_pe() of prompts sampled in the 1024
+                                           frame, through edge_sam_prompt_pe.npy
+      The decoders take the prompt positional encoding as an input, computed on the
+      CPU (see export.py and prompt_pe.py); this computes it exactly as the board
+      will, so the calibration domain matches.
 
       image_embeddings MUST come from the encoder, not random noise. The decoder's
       whole job is to attend prompts against a real embedding manifold; calibrating
@@ -35,7 +39,7 @@ calibration-writing path and it records the manifest. These are `no_preprocess`
 featuremap inputs so pack() applies no normalisation; it also adds a leading batch
 axis on save, which is harmless — hb_compile reshapes each .npy to the declared
 input shape by ELEMENT COUNT, so the on-disk rank does not matter as long as the
-count matches (256*64*64 for the embedding, 2N for coords, N for labels).
+count matches (256*64*64 for the embedding, N for labels, 256N for point_pe).
 
 Usage:
     # encoder
@@ -44,9 +48,11 @@ Usage:
 
     # decoders (needs the exported encoder ONNX to produce real embeddings)
     python calib.py --config config_decoder_sp1.yaml --part decoder \\
-                    --images /path/to/images --encoder-onnx edge_sam_encoder_bpu.onnx
+                    --images /path/to/images --encoder-onnx edge_sam_encoder_bpu.onnx \\
+                    --prompt-pe edge_sam_prompt_pe.npy
     python calib.py --config config_decoder_bp2.yaml --part decoder \\
-                    --images /path/to/images --encoder-onnx edge_sam_encoder_bpu.onnx
+                    --images /path/to/images --encoder-onnx edge_sam_encoder_bpu.onnx \\
+                    --prompt-pe edge_sam_prompt_pe.npy
 """
 import argparse
 import glob
@@ -59,6 +65,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "..", "common"))
 from calib_pack import load_config, pack  # noqa: E402
+from prompt_pe import prompt_pe  # noqa: E402
 
 IMG_SIZE = 1024
 PIXEL_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32).reshape(3, 1, 1)
@@ -147,8 +154,13 @@ def calib_encoder(cfg, a):
 def calib_decoder(cfg, a):
     if len(cfg.inputs) != 3:
         sys.exit(f"{a.config}: decoder expects 3 inputs "
-                 f"(image_embeddings;point_coords;point_labels), got {len(cfg.inputs)}")
-    emb_spec, coord_spec, label_spec = cfg.inputs
+                 f"(image_embeddings;point_labels;point_pe), got {len(cfg.inputs)}")
+    by_name = {sp.name: sp for sp in cfg.inputs}
+    if set(by_name) != {"image_embeddings", "point_labels", "point_pe"}:
+        sys.exit(f"{a.config}: decoder inputs must be image_embeddings, point_labels, point_pe; "
+                 f"got {list(by_name)} (an older export with point_coords? re-run export.py)")
+    emb_spec, label_spec, pe_spec = by_name["image_embeddings"], by_name["point_labels"], by_name["point_pe"]
+    gauss = np.load(a.prompt_pe).astype(np.float32)
     if not a.encoder_onnx:
         sys.exit("--encoder-onnx is required for --part decoder: the embeddings "
                  "MUST come from the real encoder, not random tensors")
@@ -164,7 +176,7 @@ def calib_decoder(cfg, a):
 
     files = collect_images(a.images, a.limit)
     rng = np.random.default_rng(a.seed)
-    embs, coords_list, labels_list, srcs = [], [], [], []
+    embs, pe_list, labels_list, srcs = [], [], [], []
     for f in files:
         img = cv2.imread(f, cv2.IMREAD_COLOR)
         if img is None:
@@ -173,7 +185,7 @@ def calib_decoder(cfg, a):
         emb = sess.run(None, {in_name: chw[None].astype(np.float32)})[0]  # [1,256,64,64]
         coords, labs = sample_prompt(nh, nw, npoints, labels, rng)
         embs.append(np.ascontiguousarray(emb[0]))          # [256,64,64]
-        coords_list.append(np.ascontiguousarray(coords))   # [1,N,2]
+        pe_list.append(np.ascontiguousarray(prompt_pe(coords, gauss)))  # [1,N,256]
         labels_list.append(np.ascontiguousarray(labs[..., None]))  # [1,N,1], count=N
         srcs.append({"index": len(embs) - 1, "source": os.path.basename(f),
                      "prompt": prompt})
@@ -184,8 +196,8 @@ def calib_decoder(cfg, a):
           f"embeddings from {os.path.basename(a.encoder_onnx)}, "
           f"npoints={npoints}, labels={labels}")
     pack(emb_spec, embs, fmt="npy", sources=srcs)
-    pack(coord_spec, coords_list, fmt="npy", sources=srcs)
     pack(label_spec, labels_list, fmt="npy", sources=srcs)
+    pack(pe_spec, pe_list, fmt="npy", sources=srcs)
 
 
 def infer_prompt(config_path):
@@ -203,6 +215,8 @@ def main():
     ap.add_argument("--part", required=True, choices=["encoder", "decoder"])
     ap.add_argument("--images", required=True, help="image dir or glob")
     ap.add_argument("--encoder-onnx", help="exported encoder ONNX (decoder part only)")
+    ap.add_argument("--prompt-pe", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "edge_sam_prompt_pe.npy"),
+                    help="the prompt encoding matrix export.py wrote (decoder part only)")
     ap.add_argument("--prompt", choices=list(PROMPTS),
                     help="override the sp1/bp2 arity (default: infer from --config)")
     ap.add_argument("--limit", type=int, default=64, help="max images (0 = all)")

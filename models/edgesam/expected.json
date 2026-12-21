@@ -1,60 +1,80 @@
 {
   "model": "edgesam (EdgeSAM promptable segmentation)",
-  "upstream": "EdgeSAM (chongzhou96/EdgeSAM) — RepViT image encoder + SAM two-way mask decoder, distilled from SAM",
+  "upstream": "EdgeSAM (chongzhou96/EdgeSAM) — RepViT image encoder + SAM two-way mask decoder, distilled from SAM. Starts from the authors' released ONNX: edge_sam_3x_encoder.onnx, edge_sam_3x_decoder.onnx.",
   "march": "nash-m",
   "licence": "TIER D — EdgeSAM upstream terms NOT yet reviewed. This directory is a recipe only; review the upstream licence and the weights' terms before compiling for redistribution or shipping a .hbm.",
-  "split": "One image encoder (run once per image) + two fixed-prompt mask decoders (run per prompt). sp1 = 1 foreground point; bp2 = a box as 2 corner points. The encoder/decoder split and the fixed prompt arities are the BPU adaptation; the model itself is upstream.",
+  "split": "One image encoder (run once per image) + two fixed-prompt mask decoders (run per prompt). sp1 = 1 foreground point; bp2 = a box as 2 corner points. The decoders take the prompt positional encoding as an input (point_pe), computed on the CPU from edge_sam_prompt_pe.npy (prompt_pe.py; bcdl.sam_prompt_pe).",
   "toolchain": {
     "openexplorer": "3.7.0",
     "hbdk": "4.7.5",
     "board_system": "4.0.5",
-    "note": "Recorded so a future failure can be attributed. The host HBDK and the board HBRT must match; 3.7.0 host pairs with 4.0.5 board. NOT confirmed against a fresh rebuild — no toolchain run survived for this model."
+    "note": "Built from the released ONNX by export.py (onnx, onnxsim, onnxruntime on the convert host), calibrated on 64 VOC2012 train images, compiled with OpenExplorer 3.7.0, measured on an RDK S100P with system software 4.0.5."
   },
   "cosine": {
-    "A": 0.99,
-    "B": 1.0,
-    "C": 0.99,
-    "note": "Gates, not measurements — nothing was re-run here. Run A/C per sub-model. Layer C for the pipeline is honestly the mask IoU between the float SAM decode and the board decode on a held-out prompt set, not just an embedding/logit cosine: a plausible embedding cosine does not prove the mask survives (same failure mode as OSNet). For the decoders, layer C must be fed REAL encoder embeddings, never random tensors."
+    "encoder_embedding": 0.9623,
+    "encoder_embedding_min": 0.9143,
+    "note": "Board encoder embedding vs the float encoder (ONNX Runtime) on the 24 evaluation images. The decoders are gated on mask IoU, not a cosine: the box decoder with coordinates in was the case where per-node cosines (apart from the coordinate normalisation's 0.18) looked tolerable and the masks were not."
   },
   "submodels": {
     "encoder": {
       "onnx": "edge_sam_encoder_bpu.onnx",
       "prefix": "edge_sam_encoder_nashm",
-      "input": "raw_image [1,3,1024,1024] (featuremap, no_preprocess — SAM normalise baked into the graph; board feeds raw pixels after resize-longest-side-1024 + pad)",
-      "output": "image_embeddings [1,256,64,64] (SAM-standard embedding dimension)",
-      "quantisation": "compiler default (no optimization directive). RepViT is a CNN — no LayerNorm-precision concern. Not independently verified here.",
-      "note": "The heavy sub-model; runs once per image. Shapes are SAM-standard (1024 input, 256x64x64 embedding); not re-measured from a fresh export here."
+      "input": "raw_image [1,3,1024,1024] (featuremap, no_preprocess — SAM normalisation prepended by export.py; board feeds raw RGB pixels after resize-longest-side-1024 + pad)",
+      "output": "image_embeddings [1,256,64,64]",
+      "quantisation": "compiler default (no optimization directive): int8, the neck's LayerNorms int16 by the compiler's choice."
     },
     "decoder_sp1": {
-      "onnx": "decoder_sp1.onnx",
-      "prefix": "edge_sam_decoder_sp1_nashm",
-      "inputs": "image_embeddings [1,256,64,64]; point_coords [1,1,2]; point_labels [1,1] (label {1} = foreground)",
-      "outputs": "scores [1,K]; masks [1,K,256,256] low-res mask logits — upsample to the original frame is CPU post-processing (orig_im_size resize removed from the graph). K is the SAM candidate count; not re-measured here.",
-      "quantisation": "compiler default. Not independently verified here."
+      "onnx": "decoder_sp1_pe.onnx",
+      "prefix": "edge_sam_decoder_sp1_pe_nashm",
+      "inputs": "image_embeddings [1,256,64,64]; point_labels [1,1] (label {1} = foreground); point_pe [1,1,256]",
+      "outputs": "scores [1,4]; masks [1,4,256,256] low-res mask logits — upsampled to the original frame on the CPU",
+      "quantisation": "compiler default (int8)."
     },
     "decoder_bp2": {
-      "onnx": "decoder_bp2.onnx",
-      "prefix": "edge_sam_decoder_bp2_nashm",
-      "inputs": "image_embeddings [1,256,64,64]; point_coords [1,2,2]; point_labels [1,2] (labels {2,3} = box top-left, bottom-right)",
-      "outputs": "scores [1,K]; masks [1,K,256,256] low-res mask logits — upsample on the CPU as above.",
-      "quantisation": "compiler default. Not independently verified here.",
-      "note": "Identical to sp1 except the prompt arity (2 points vs 1). A separate compiled decoder because the BPU graph is static."
+      "onnx": "decoder_bp2_pe.onnx",
+      "prefix": "edge_sam_decoder_bp2_pe_nashm",
+      "inputs": "image_embeddings [1,256,64,64]; point_labels [1,2] (labels {2,3} = box top-left, bottom-right); point_pe [1,2,256]",
+      "outputs": "scores [1,4]; masks [1,4,256,256]",
+      "quantisation": "compiler default (int8)."
+    },
+    "prompt_pe": {
+      "file": "edge_sam_prompt_pe.npy",
+      "shape": [
+        2,
+        128
+      ],
+      "note": "The prompt encoder's Gaussian matrix, written by export.py from the released decoder. point_pe = [sin, cos] of 2*pi*(2*(xy+0.5)/1024 - 1) @ G."
     }
   },
   "measured": {
-    "note": "NO on-board latency / FPS / cosine / IoU figures survived in the salvage material for any of the three sub-models. Left null on purpose — do not invent them. Measure on an S100P with hrt_model_exec on a quiet board and fill in per sub-model.",
-    "encoder": {"hbm_bytes": null, "latency_ms": null, "fps": null, "cosine_vs_fp32": null},
-    "decoder_sp1": {"hbm_bytes": null, "latency_ms": null, "fps": null, "cosine_vs_fp32": null},
-    "decoder_bp2": {"hbm_bytes": null, "latency_ms": null, "fps": null, "cosine_vs_fp32": null}
+    "latency_ms": {
+      "encoder_bpu": 7.91,
+      "decoder_sp1_bpu": 1.68,
+      "decoder_bp2_bpu": 1.64,
+      "decoder_cpu": 1.03,
+      "note": "bpurt-run perf medians, RDK S100P. hb_compile estimates the encoder at 3.5 ms; with the neck cut off it takes 7.75 ms and with its LayerNorm means as 1x1 convolutions 7.88 ms, so the time is in the RepViT backbone. The decoders' CPU time is the stability score of the released decoder (Greater/ReduceSum/Cast). Through BCDL's SamSession (scripts/board_bench.py): 18.0 ms per image, 4.5 ms per prompt."
+    },
+    "eval": "eval_prep.py + eval_board.py: 24 VOC2012 val images, up to 3 objects each (largest first, >= 1% of the image), a point (interior point farthest from the boundary) and a box (bounding box) per object, 76 prompts; float reference = the released model in ONNX Runtime with optimisations off."
   },
   "task_metric": {
-    "name": "mask IoU vs the float EdgeSAM decode on a held-out image + prompt set (sp1 point prompts and bp2 box prompts scored separately)",
-    "protocol": "Encode each held-out image once with the board encoder; for each prompt run the matching board decoder, upsample the low-res mask on the CPU, and compare against the float EdgeSAM (encoder+decoder) mask at the same prompt. Report mean IoU per build.",
-    "threshold": null,
-    "measured": null,
-    "note": "No board-measured IoU survived. The reference decode is the upstream float EdgeSAM pipeline; the acceptance numbers were never recorded here."
+    "name": "mask IoU with the VOC2012 instance mask (border ignored), mask picked as SAM does for the float model (point: best of the 3 multimask scores; box: single-mask output 0)",
+    "float": {
+      "point": 0.626,
+      "box": 0.887
+    },
+    "board": {
+      "point": 0.622,
+      "box": 0.859,
+      "point_largest_mask_pick": 0.77,
+      "box_largest_mask_pick": 0.829
+    },
+    "iou_with_float_mask": {
+      "point": 0.879,
+      "box": 0.899
+    },
+    "coordinates_in": {
+      "note": "The decoders exported with point_coords (the encoding inside the graph), same eval: int8 box 0.546 (vs float mask 0.570), point 0.579; int16 everywhere box 0.605; int16 + float softmax box 0.603. The coordinate normalisation's quantised cosine is 0.18 in the box decoder at int8 and int16."
+    }
   },
-  "board_verification": {
-    "note": "Not run in this repo. The recipe reconstructs the export split (encoder + two fixed-prompt decoders), the featuremap/no_preprocess input contract, and — the load-bearing part — the multi-input decoder calibration that feeds REAL encoder embeddings plus sampled prompts. The three-layer close-out (A/B/C) and the IoU task metric still need to be run and recorded on an S100P."
-  }
+  "board_verification": "Measured on an RDK S100P through bcdl.SamSession (the board evaluation and BCDL's tests tests/test_promptable_seg.py, tests/test_sam_session_board_py.py)."
 }

@@ -1,198 +1,202 @@
 #!/usr/bin/env python3
-"""[1/3] Export EdgeSAM -> BPU-friendly ONNX: one encoder + two fixed-prompt decoders.
+"""[1/3] EdgeSAM's released ONNX -> BPU-friendly ONNX: one encoder, two fixed-prompt decoders.
 
 Upstream: chongzhou96/EdgeSAM ("EdgeSAM: Prompt-In-the-Loop Distillation for
 On-Device Deployment of SAM"). EdgeSAM keeps SAM's promptable-segmentation split
 but replaces the ViT-H image encoder with a lightweight RepViT backbone distilled
-from SAM, so the whole thing runs on an edge device. The prompt encoder and the
-two-way mask decoder are SAM's, unchanged in shape (256x64x64 image embedding).
+from SAM. Its authors publish the model as two ONNX files, and this script starts
+from those:
 
-This script drives the UPSTREAM EdgeSAM export (from a `--repo` checkout) and cuts
-it into three static graphs. The split and the fixed prompt shapes ARE the BPU
-adaptation — everything else is the upstream model:
+  edge_sam_3x_encoder.onnx   image [1,3,1024,1024] (SAM-normalised) -> image_embeddings [1,256,64,64]
+  edge_sam_3x_decoder.onnx   image_embeddings; point_coords [1,n,2]; point_labels [1,n] -> scores, masks
 
-  edge_sam_encoder_bpu.onnx   raw_image [1,3,1024,1024]  -> image_embeddings [1,256,64,64]
-  decoder_sp1.onnx            (image_embeddings; point_coords [1,1,2]; point_labels [1,1])
-  decoder_bp2.onnx            (image_embeddings; point_coords [1,2,2]; point_labels [1,2])
+and writes:
 
-Why split encoder / decoder at all:
-  The encoder is the expensive part and depends only on the image, so it runs
-  ONCE per frame. The decoder is tiny and runs once PER PROMPT (every click/box).
-  A single fused graph would re-run the encoder on every prompt. Splitting lets
-  BCDL cache the embedding and pay only the cheap decoder per interaction.
+  edge_sam_encoder_bpu.onnx  raw_image [1,3,1024,1024] -> image_embeddings [1,256,64,64]
+  decoder_sp1_pe.onnx        image_embeddings; point_labels [1,1]; point_pe [1,1,256] -> scores [1,4], masks [1,4,256,256]
+  decoder_bp2_pe.onnx        image_embeddings; point_labels [1,2]; point_pe [1,2,256] -> scores [1,4], masks [1,4,256,256]
+  edge_sam_prompt_pe.npy     the prompt encoder's Gaussian matrix [2,128] float32
 
-Why TWO decoders (sp1 vs bp2):
-  SAM's reference ONNX decoder takes a DYNAMIC number of prompt points plus
-  mask_input / has_mask_input / orig_im_size. A BPU graph is STATIC: the number of
-  prompt points is baked into the shapes at export time. So each prompt arity is a
-  separate compiled decoder:
-    sp1 = 1 foreground point                       -> point_coords [1,1,2], labels [1,1]
-    bp2 = a box, encoded as its 2 corners          -> point_coords [1,2,2], labels [1,2]
-  SAM point-label convention: 1 = foreground, 0 = background, 2 = box top-left,
-  3 = box bottom-right, -1 = padding. sp1 uses label {1}; bp2 uses labels {2,3}.
-  We also drop the dynamic dense-prompt path (mask_input/has_mask_input) and the
-  orig_im_size resize — the low-res mask upsample to the original frame is CPU
-  post-processing in BCDL, not in the graph.
+Three changes, each for the BPU:
 
-Encoder input `raw_image` + `no_preprocess` (see config_encoder.yaml):
-  SAM normalises with pixel_mean/pixel_std. This export BAKES that normalisation
-  into the encoder graph (a Sub/Div at the front), which is why the input is named
-  `raw_image` and the compiler config declares `no_preprocess` — the board hands
-  the graph raw pixels and the graph normalises internally. The resize-longest-
-  side-to-1024 + pad-to-square letterbox stays on the CPU: it is per-image and
-  aspect-dependent, so it cannot be a static graph. Pass --no-bake-norm if your
-  upstream export leaves normalisation on the CPU instead; then the board must feed
-  an already-normalised tensor and calib.py must be run with --cpu-normalize.
+1. The encoder takes raw pixels. SAM normalises with pixel_mean / pixel_std; this
+   prepends that (Sub, Div), so the input is `raw_image` and config_encoder.yaml
+   declares `no_preprocess`. The resize-longest-side-to-1024 + pad letterbox stays
+   on the CPU: it is per-image and aspect-dependent.
 
-Run on the convert host, in a torch env that can import the EdgeSAM `--repo`.
+2. A fixed number of prompt points. A BPU graph is static, so each prompt arity is
+   its own decoder: sp1 = one foreground point (label 1), bp2 = a box as its two
+   corners (labels 2, 3). onnxsim folds the point count into the shapes.
 
-Usage:
-    python export.py --repo /path/to/EdgeSAM \\
-                     --ckpt /path/to/EdgeSAM/weights/edge_sam.pth \\
-                     --out-dir .
+3. The prompt positional encoding comes in as an input. SAM encodes each point as
+   [sin, cos] of its normalised coordinate projected through a random Gaussian
+   matrix. Compiled for the BPU, that path breaks: in the box decoder the
+   normalisation's quantised cosine is 0.18 at int8 and at int16, and on an RDK
+   S100P the box decoder's masks then agree with the ground truth at IoU 0.55
+   where the float model reaches 0.89. Bit width and softmax precision do not fix
+   it; computing the encoding on the CPU does (IoU 0.86). So the decoders are cut
+   after it: they take `point_pe` [1,N,256] (prompt_pe.py is its one definition;
+   BCDL's SamSession computes it) and the matrix is written out next to them. The
+   per-label embeddings stay in the graph.
+
+The script checks itself with ONNX Runtime: the cut decoders, fed prompt_pe() of
+random prompts, against the released decoder fed the coordinates; the encoder
+against the released one fed normalised pixels.
+
+Usage (the convert host, an env with onnx, onnxsim and onnxruntime):
+    python export.py --encoder /path/to/edge_sam_3x_encoder.onnx \\
+                     --decoder /path/to/edge_sam_3x_decoder.onnx --out-dir .
 """
 import argparse
 import os
-import sys
 
-import torch
+import numpy as np
+import onnx
+from onnx import TensorProto, helper, numpy_helper
 
+from prompt_pe import IMG_SIZE, prompt_pe
 
-# SAM preprocessing constants (RGB, 0-255 domain), img size 1024, embed 256x64x64.
 PIXEL_MEAN = [123.675, 116.28, 103.53]
 PIXEL_STD = [58.395, 57.12, 57.375]
-IMG_SIZE = 1024
 
 
-def cap_ir(path, ir=9):
+def cap_ir(m, ir):
     """HBDK 4.x rejects IR > 9. Header change, not an operator downgrade."""
-    import onnx
-    m = onnx.load(path)
-    m.ir_version = ir
-    onnx.save(m, path)
+    m.ir_version = min(m.ir_version, ir)
+    return m
 
 
-class EncoderWrap(torch.nn.Module):
-    """Image encoder with SAM normalisation optionally baked in.
-
-    forward(raw_image[1,3,1024,1024]) -> image_embeddings[1,256,64,64].
-    When bake_norm, the graph subtracts pixel_mean and divides by pixel_std so the
-    board can feed raw pixels (hence `raw_image` + `no_preprocess`).
-    """
-
-    def __init__(self, image_encoder, bake_norm=True):
-        super().__init__()
-        self.image_encoder = image_encoder
-        self.bake_norm = bake_norm
-        self.register_buffer("mean", torch.tensor(PIXEL_MEAN).view(1, 3, 1, 1))
-        self.register_buffer("std", torch.tensor(PIXEL_STD).view(1, 3, 1, 1))
-
-    def forward(self, raw_image):
-        x = raw_image
-        if self.bake_norm:
-            x = (x - self.mean) / self.std
-        return self.image_encoder(x)
+def export_encoder(src, dst, ir):
+    m = onnx.load(src)
+    g = m.graph
+    assert len(g.input) == 1, [i.name for i in g.input]
+    old = g.input[0].name
+    g.initializer.extend([
+        numpy_helper.from_array(np.array(PIXEL_MEAN, np.float32).reshape(1, 3, 1, 1), "pixel_mean"),
+        numpy_helper.from_array(np.array(PIXEL_STD, np.float32).reshape(1, 3, 1, 1), "pixel_std")])
+    g.node.insert(0, helper.make_node("Div", ["raw_image_centred", "pixel_std"], [old], name="/normalise/Div"))
+    g.node.insert(0, helper.make_node("Sub", ["raw_image", "pixel_mean"], ["raw_image_centred"], name="/normalise/Sub"))
+    shape = [d.dim_value for d in g.input[0].type.tensor_type.shape.dim]
+    g.input.remove(g.input[0])
+    g.input.insert(0, helper.make_tensor_value_info("raw_image", TensorProto.FLOAT, shape))
+    onnx.checker.check_model(m)
+    onnx.save(cap_ir(m, ir), dst)
+    print(f"[export] encoder -> {dst}")
 
 
-class DecoderWrap(torch.nn.Module):
-    """SAM prompt encoder + mask decoder at a FIXED prompt arity.
+def find_pe(g):
+    """The prompt positional encoding: the Concat of a Sin and a Cos that hang off
+    point_coords, and the Gaussian matrix in the MatMul in front of them."""
+    prod = {o: n for n in g.node for o in n.output}
+    inits = {i.name: i for i in g.initializer}
 
-    Mirrors the upstream SamOnnxModel path but with a static point count and
-    without the dynamic mask_input / has_mask_input / orig_im_size inputs. Outputs
-    the low-res mask logits and the per-mask score; the upsample to the original
-    frame is done on the CPU in BCDL.
+    def upstream(t, seen=None):
+        seen = set() if seen is None else seen
+        n = prod.get(t)
+        if n is None or n.name in seen:
+            return seen
+        seen.add(n.name)
+        for x in n.input:
+            upstream(x, seen)
+        return seen
 
-    forward(image_embeddings[1,256,64,64],
-            point_coords[1,N,2], point_labels[1,N]) -> (scores[1,K], masks[1,K,256,256])
-    """
-
-    def __init__(self, prompt_encoder, mask_decoder, npoints):
-        super().__init__()
-        self.prompt_encoder = prompt_encoder
-        self.mask_decoder = mask_decoder
-        self.npoints = npoints
-
-    def forward(self, image_embeddings, point_coords, point_labels):
-        # Sparse prompt embeddings from the (static) point set. This follows SAM's
-        # prompt encoder: positional encoding of the coords + per-label embeddings.
-        points = (point_coords, point_labels)
-        sparse_emb, dense_emb = self.prompt_encoder(
-            points=points, boxes=None, masks=None)
-
-        low_res_masks, scores = self.mask_decoder(
-            image_embeddings=image_embeddings,
-            image_pe=self.prompt_encoder.get_dense_pe(),
-            sparse_prompt_embeddings=sparse_emb,
-            dense_prompt_embeddings=dense_emb,
-            multimask_output=False,
-        )
-        return scores, low_res_masks
-
-
-def build_model(repo, ckpt):
-    """Import EdgeSAM from the checkout and load its weights.
-
-    Upstream API (EdgeSAM registry). Kept behind this one function so the exact
-    entry point is easy to adjust to the checkout in hand — the terms of the
-    upstream repo are NOT reviewed here (licence tier D); confirm before use.
-    """
-    sys.path.insert(0, repo)
-    from edge_sam import sam_model_registry  # noqa: E402
-    model = sam_model_registry["edge_sam"](checkpoint=ckpt)
-    return model.eval()
+    for n in g.node:
+        if n.op_type != "Concat" or len(n.input) != 2:
+            continue
+        a, b = (prod.get(x) for x in n.input)
+        if not (a is not None and b is not None and (a.op_type, b.op_type) == ("Sin", "Cos")):
+            continue
+        names = upstream(n.output[0])
+        nodes = [x for x in g.node if x.name in names]
+        if not any("point_coords" in x.input for x in nodes):
+            continue
+        mm = [x for x in nodes if x.op_type == "MatMul"]
+        assert len(mm) == 1, [x.name for x in mm]
+        w = [x for x in mm[0].input if x in inits]
+        assert len(w) == 1, mm[0].input
+        gauss = numpy_helper.to_array(inits[w[0]]).astype(np.float32)
+        assert gauss.shape == (2, 128), gauss.shape
+        return n, gauss
+    raise SystemExit("prompt positional encoding (Concat of Sin, Cos from point_coords) not found")
 
 
-def export_encoder(model, out_dir, bake_norm, opset, ir):
-    path = os.path.join(out_dir, "edge_sam_encoder_bpu.onnx")
-    wrap = EncoderWrap(model.image_encoder, bake_norm=bake_norm).eval()
-    dummy = torch.zeros(1, 3, IMG_SIZE, IMG_SIZE)  # raw pixels, 0-255 domain
-    with torch.no_grad():
-        torch.onnx.export(
-            wrap, dummy, path,
-            input_names=["raw_image"], output_names=["image_embeddings"],
-            opset_version=opset)
-    cap_ir(path, ir)
-    print(f"[export] encoder -> {path}  (bake_norm={bake_norm})")
-    return path
+def export_decoder(src, dst, npoints, ir):
+    from onnxsim import simplify
+    m, ok = simplify(onnx.load(src), overwrite_input_shapes={
+        "image_embeddings": [1, 256, 64, 64], "point_coords": [1, npoints, 2], "point_labels": [1, npoints]})
+    assert ok, "onnxsim could not validate the simplified decoder"
+    g = m.graph
+    concat, gauss = find_pe(g)
+    pe = concat.output[0]
+    for n in g.node:
+        for k, x in enumerate(n.input):
+            if x == pe:
+                n.input[k] = "point_pe"
+    g.input.append(helper.make_tensor_value_info("point_pe", TensorProto.FLOAT, [1, npoints, 256]))
+    outs = {o.name for o in g.output}
+    while True:                                     # drop what fed only the encoding
+        used = {x for n in g.node for x in n.input} | outs
+        dead = [n for n in g.node if not any(o in used for o in n.output)]
+        if not dead:
+            break
+        for n in dead:
+            g.node.remove(n)
+    used = {x for n in g.node for x in n.input}
+    for i in [i for i in g.input if i.name not in used]:
+        g.input.remove(i)
+    for i in [i for i in g.initializer if i.name not in used]:
+        g.initializer.remove(i)
+    assert [i.name for i in g.input] == ["image_embeddings", "point_labels", "point_pe"], [i.name for i in g.input]
+    onnx.checker.check_model(m)
+    onnx.save(cap_ir(m, ir), dst)
+    print(f"[export] decoder -> {dst}  (points={npoints}; inputs image_embeddings, point_labels, point_pe)")
+    return gauss
 
 
-def export_decoder(model, out_dir, name, npoints, label_values, opset, ir):
-    path = os.path.join(out_dir, name)
-    wrap = DecoderWrap(model.prompt_encoder, model.mask_decoder, npoints).eval()
-    emb = torch.zeros(1, 256, 64, 64)
-    coords = torch.zeros(1, npoints, 2)
-    labels = torch.tensor([label_values], dtype=torch.float32)  # [1, npoints]
-    with torch.no_grad():
-        torch.onnx.export(
-            wrap, (emb, coords, labels), path,
-            input_names=["image_embeddings", "point_coords", "point_labels"],
-            output_names=["scores", "masks"],
-            opset_version=opset)
-    cap_ir(path, ir)
-    print(f"[export] decoder -> {path}  (npoints={npoints}, labels={label_values})")
-    return path
+def check(enc_src, enc_dst, dec_src, dec_dsts, gauss, seed=0):
+    import onnxruntime as ort
+    so = ort.SessionOptions()
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    rng = np.random.default_rng(seed)
+    raw = rng.uniform(0, 255, (1, 3, IMG_SIZE, IMG_SIZE)).astype(np.float32)
+    norm = (raw - np.array(PIXEL_MEAN, np.float32).reshape(1, 3, 1, 1)) / np.array(PIXEL_STD, np.float32).reshape(1, 3, 1, 1)
+    a = ort.InferenceSession(enc_src, so).run(None, {"image": norm})[0]
+    b = ort.InferenceSession(enc_dst, so).run(None, {"raw_image": raw})[0]
+    print(f"[check] encoder: max |diff| {np.abs(a - b).max():.3g} (max |out| {np.abs(a).max():.3g})")
+    ref = ort.InferenceSession(dec_src, so)
+    for path, labels in dec_dsts:
+        s = ort.InferenceSession(path, so)
+        worst = 0.0
+        for _ in range(4):
+            emb = rng.standard_normal((1, 256, 64, 64)).astype(np.float32) * 0.2
+            pts = np.sort(rng.uniform(0, IMG_SIZE, (1, len(labels), 2)).astype(np.float32), axis=1)
+            lab = np.array([labels], np.float32)
+            r = ref.run(None, {"image_embeddings": emb, "point_coords": pts, "point_labels": lab})
+            o = s.run(None, {"image_embeddings": emb, "point_labels": lab, "point_pe": prompt_pe(pts, gauss)})
+            worst = max(worst, max(float(np.abs(x - y).max()) for x, y in zip(r, o)))
+        print(f"[check] {os.path.basename(path)}: max |diff| against the released decoder {worst:.3g}")
 
 
 def main():
-    ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--repo", required=True, help="EdgeSAM checkout")
-    ap.add_argument("--ckpt", required=True, help="EdgeSAM weights (.pth)")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--encoder", required=True, help="EdgeSAM's edge_sam_3x_encoder.onnx")
+    ap.add_argument("--decoder", required=True, help="EdgeSAM's edge_sam_3x_decoder.onnx")
     ap.add_argument("--out-dir", default=".")
-    ap.add_argument("--no-bake-norm", action="store_true",
-                    help="leave SAM normalisation on the CPU (board feeds a "
-                         "normalised tensor; run calib.py with --cpu-normalize)")
-    ap.add_argument("--opset", type=int, default=17)
     ap.add_argument("--ir", type=int, default=9, help="cap IR; HBDK 4.x rejects IR>9")
     a = ap.parse_args()
-
-    os.makedirs(os.path.abspath(a.out_dir), exist_ok=True)
-    model = build_model(a.repo, a.ckpt)
-
-    export_encoder(model, a.out_dir, not a.no_bake_norm, a.opset, a.ir)
-    # sp1: one foreground point (label 1). bp2: a box's two corners (labels 2,3).
-    export_decoder(model, a.out_dir, "decoder_sp1.onnx", 1, [1.0], a.opset, a.ir)
-    export_decoder(model, a.out_dir, "decoder_bp2.onnx", 2, [2.0, 3.0], a.opset, a.ir)
+    os.makedirs(a.out_dir, exist_ok=True)
+    enc = os.path.join(a.out_dir, "edge_sam_encoder_bpu.onnx")
+    export_encoder(a.encoder, enc, a.ir)
+    builds = [("decoder_sp1_pe.onnx", [1.0]), ("decoder_bp2_pe.onnx", [2.0, 3.0])]
+    gauss = None
+    for name, labels in builds:
+        g = export_decoder(a.decoder, os.path.join(a.out_dir, name), len(labels), a.ir)
+        assert gauss is None or np.array_equal(gauss, g)
+        gauss = g
+    pe_path = os.path.join(a.out_dir, "edge_sam_prompt_pe.npy")
+    np.save(pe_path, gauss)
+    print(f"[export] prompt encoding matrix -> {pe_path} {gauss.shape}")
+    check(a.encoder, enc, a.decoder, [(os.path.join(a.out_dir, n), l) for n, l in builds], gauss)
     print("[export] done. Now run calib.py for the encoder and each decoder build.")
 
 
